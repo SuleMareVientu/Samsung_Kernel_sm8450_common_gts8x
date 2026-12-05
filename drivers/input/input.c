@@ -375,10 +375,143 @@ static int input_get_disposition(struct input_dev *dev,
 	return disposition;
 }
 
+#ifdef CONFIG_KSU_SUSFS
+extern struct static_key_true ksu_is_input_hook_enabled;
+extern __attribute__((cold)) int ksu_handle_input_handle_event(
+			unsigned int *type, unsigned int *code, int *value);
+#endif
+
+#define SEC_TS_MAX_SLOTS 16
+
+static struct input_dev *sec_ts_dev;
+static int sec_ts_tid[SEC_TS_MAX_SLOTS];
+static bool sec_ts_direct_palm[SEC_TS_MAX_SLOTS];
+static bool sec_ts_palm_slot[SEC_TS_MAX_SLOTS];
+static bool sec_ts_round_ramp[SEC_TS_MAX_SLOTS];
+static bool sec_ts_slot_have_pos[SEC_TS_MAX_SLOTS];
+static bool sec_ts_edge_escaped[SEC_TS_MAX_SLOTS];
+static int sec_ts_prev_hi[SEC_TS_MAX_SLOTS];
+static int sec_ts_slot_sx[SEC_TS_MAX_SLOTS];
+static int sec_ts_slot_sy[SEC_TS_MAX_SLOTS];
+
+static unsigned long sec_ts_palm_hint_until;
+static unsigned long sec_ts_last_palm_jiffies;
+static int sec_ts_last_palm_x;
+static int sec_ts_last_palm_y;
+static bool sec_ts_have_last_palm;
+
+static int sec_touch_palm_hi = 28;
+static int sec_touch_palm_lo = 8;
+static int sec_touch_palm_diff = 10;
+static int sec_touch_hint_hi = 18;
+static int sec_touch_hint_diff = 8;
+static int sec_touch_edge_hi = 20;
+static int sec_touch_edge_px = 60;
+static int sec_touch_halo_px = 650;
+static int sec_touch_halo_ms = 150;
+static int sec_touch_hint_ms = 200;
+static int sec_touch_debug;
+
+module_param_named(sec_touch_palm_hi, sec_touch_palm_hi, int, 0644);
+module_param_named(sec_touch_palm_lo, sec_touch_palm_lo, int, 0644);
+module_param_named(sec_touch_palm_diff, sec_touch_palm_diff, int, 0644);
+module_param_named(sec_touch_hint_hi, sec_touch_hint_hi, int, 0644);
+module_param_named(sec_touch_hint_diff, sec_touch_hint_diff, int, 0644);
+module_param_named(sec_touch_edge_hi, sec_touch_edge_hi, int, 0644);
+module_param_named(sec_touch_edge_px, sec_touch_edge_px, int, 0644);
+module_param_named(sec_touch_halo_px, sec_touch_halo_px, int, 0644);
+module_param_named(sec_touch_halo_ms, sec_touch_halo_ms, int, 0644);
+module_param_named(sec_touch_hint_ms, sec_touch_hint_ms, int, 0644);
+module_param_named(sec_touch_debug, sec_touch_debug, int, 0644);
+
+static int sec_ts_edge_dist(struct input_dev *dev, int x, int y)
+{
+	int max_x = (dev->absinfo && dev->absinfo[ABS_MT_POSITION_X].maximum > 0) ?
+		dev->absinfo[ABS_MT_POSITION_X].maximum : 1599;
+	int max_y = (dev->absinfo && dev->absinfo[ABS_MT_POSITION_Y].maximum > 0) ?
+		dev->absinfo[ABS_MT_POSITION_Y].maximum : 2559;
+	int dx = min(x, max(0, max_x - x));
+	int dy = min(y, max(0, max_y - y));
+
+	return min(dx, dy);
+}
+
+static int sec_ts_mod_diff(int a, int b)
+{
+	int d = abs(a - b);
+
+	if (a <= 255 && b <= 255 && d > 128)
+		return 256 - d;
+	return d;
+}
+
 static void input_handle_event(struct input_dev *dev,
 			       unsigned int type, unsigned int code, int value)
 {
-	int disposition = input_get_disposition(dev, type, code, &value);
+	int disposition;
+
+	if (type == EV_ABS && code == ABS_MT_TOOL_TYPE &&
+	    dev->name && !strcmp(dev->name, "sec_touchscreen"))
+		return;
+
+	disposition = input_get_disposition(dev, type, code, &value);
+
+	if (dev->name && !strcmp(dev->name, "sec_touchscreen")) {
+		if (dev != sec_ts_dev) {
+			sec_ts_dev = dev;
+			memset(sec_ts_tid, 0xff, sizeof(sec_ts_tid));
+			memset(sec_ts_direct_palm, 0, sizeof(sec_ts_direct_palm));
+			memset(sec_ts_palm_slot, 0, sizeof(sec_ts_palm_slot));
+			memset(sec_ts_round_ramp, 0, sizeof(sec_ts_round_ramp));
+			memset(sec_ts_slot_have_pos, 0, sizeof(sec_ts_slot_have_pos));
+			memset(sec_ts_edge_escaped, 0, sizeof(sec_ts_edge_escaped));
+			memset(sec_ts_prev_hi, 0, sizeof(sec_ts_prev_hi));
+			sec_ts_palm_hint_until = 0;
+			sec_ts_last_palm_jiffies = 0;
+			sec_ts_have_last_palm = false;
+		}
+
+		if (type == EV_KEY && code == 0x118) {
+			if (value)
+				sec_ts_palm_hint_until =
+					jiffies + msecs_to_jiffies(sec_touch_hint_ms);
+			else
+				sec_ts_palm_hint_until = 0;
+		}
+
+		if (type == EV_ABS && dev->mt) {
+			int slot = dev->mt->slot;
+
+			if (slot >= 0 && slot < SEC_TS_MAX_SLOTS) {
+				if (code == ABS_MT_TRACKING_ID) {
+					if (value < 0) {
+						sec_ts_tid[slot] = -1;
+						sec_ts_direct_palm[slot] = false;
+						sec_ts_palm_slot[slot] = false;
+						sec_ts_round_ramp[slot] = false;
+						sec_ts_slot_have_pos[slot] = false;
+						sec_ts_edge_escaped[slot] = false;
+						sec_ts_prev_hi[slot] = 0;
+					} else if (sec_ts_tid[slot] != value) {
+						sec_ts_tid[slot] = value;
+						sec_ts_direct_palm[slot] = false;
+						sec_ts_palm_slot[slot] = false;
+						sec_ts_round_ramp[slot] = false;
+						sec_ts_slot_have_pos[slot] = false;
+						sec_ts_edge_escaped[slot] = false;
+						sec_ts_prev_hi[slot] = 0;
+						input_mt_set_value(&dev->mt->slots[slot],
+								   ABS_MT_TOOL_TYPE, -1);
+					}
+				}
+			}
+		}
+	}
+
+#ifdef CONFIG_KSU_SUSFS
+	if (static_branch_unlikely(&ksu_is_input_hook_enabled))
+		ksu_handle_input_handle_event(&type, &code, &value);
+#endif
 
 	if (disposition != INPUT_IGNORE_EVENT && type != EV_SYN)
 		add_input_randomness(type, code, value);
@@ -391,6 +524,8 @@ static void input_handle_event(struct input_dev *dev,
 
 	if (disposition & INPUT_PASS_TO_HANDLERS) {
 		struct input_value *v;
+		bool is_sec_ts = dev->name &&
+				strcmp(dev->name, "sec_touchscreen") == 0;
 
 		if (disposition & INPUT_SLOT) {
 			v = &dev->vals[dev->num_vals++];
@@ -399,10 +534,202 @@ static void input_handle_event(struct input_dev *dev,
 			v->value = dev->mt->slot;
 		}
 
-		v = &dev->vals[dev->num_vals++];
-		v->type = type;
-		v->code = code;
-		v->value = value;
+		/*
+		 * Classify active Novatek slots once all frame axes are in,
+		 * keep halo isolated to direct palms,
+		 * and emit ABS_MT_SLOT + ABS_MT_TOOL_TYPE only on transitions
+		 * while keeping absinfo[ABS_MT_SLOT] synchronized.
+		 */
+		if (is_sec_ts && dev->mt && type == EV_SYN && code == SYN_REPORT) {
+			int nslots = min_t(int, dev->mt->num_slots, SEC_TS_MAX_SLOTS);
+			unsigned long now = jiffies;
+			bool hint = time_before(now, sec_ts_palm_hint_until);
+			bool any_direct = false;
+			int best = -1, best_hi = -1;
+			int i;
+
+			for (i = 0; i < nslots; i++) {
+				struct input_mt_slot *slot = &dev->mt->slots[i];
+				int x, y, ed, major, minor, hi;
+
+				if (input_mt_get_value(slot, ABS_MT_TRACKING_ID) < 0)
+					continue;
+
+				x = input_mt_get_value(slot, ABS_MT_POSITION_X);
+				y = input_mt_get_value(slot, ABS_MT_POSITION_Y);
+				ed = sec_ts_edge_dist(dev, x, y);
+				if (!sec_ts_slot_have_pos[i]) {
+					sec_ts_slot_sx[i] = x;
+					sec_ts_slot_sy[i] = y;
+					sec_ts_slot_have_pos[i] = true;
+					sec_ts_edge_escaped[i] = (ed > sec_touch_edge_px + 25);
+				} else if (ed > sec_touch_edge_px + 25) {
+					sec_ts_edge_escaped[i] = true;
+				}
+
+				if (hint) {
+					major = input_mt_get_value(slot, ABS_MT_TOUCH_MAJOR);
+					minor = input_mt_get_value(slot, ABS_MT_TOUCH_MINOR);
+					hi = max(major, minor);
+					if (hi > best_hi) {
+						best_hi = hi;
+						best = i;
+					}
+				}
+			}
+
+			if (hint && best >= 0 && !sec_ts_palm_slot[best] &&
+			    !sec_ts_round_ramp[best]) {
+				struct input_mt_slot *hs = &dev->mt->slots[best];
+				int hmaj = input_mt_get_value(hs, ABS_MT_TOUCH_MAJOR);
+				int hmin = input_mt_get_value(hs, ABS_MT_TOUCH_MINOR);
+				int hlo = min(hmaj, hmin);
+				int hdf = sec_ts_mod_diff(hmaj, hmin);
+
+				if (best_hi >= sec_touch_hint_hi &&
+				    hlo >= sec_touch_palm_lo &&
+				    hdf >= sec_touch_hint_diff) {
+					sec_ts_direct_palm[best] = true;
+					sec_ts_palm_slot[best] = true;
+				}
+			}
+
+			/* Pass 1: Direct palm classification */
+			for (i = 0; i < nslots; i++) {
+				struct input_mt_slot *slot = &dev->mt->slots[i];
+				int major, minor, hi, lo, df, x, y, ed0;
+
+				if (input_mt_get_value(slot, ABS_MT_TRACKING_ID) < 0)
+					continue;
+
+				major = input_mt_get_value(slot, ABS_MT_TOUCH_MAJOR);
+				minor = input_mt_get_value(slot, ABS_MT_TOUCH_MINOR);
+				hi = max(major, minor);
+				lo = min(major, minor);
+				df = sec_ts_mod_diff(major, minor);
+				x = input_mt_get_value(slot, ABS_MT_POSITION_X);
+				y = input_mt_get_value(slot, ABS_MT_POSITION_Y);
+
+				if (!sec_ts_palm_slot[i]) {
+					if ((hi >= sec_touch_palm_hi && df < sec_touch_palm_diff) ||
+					    (sec_ts_prev_hi[i] >= 100 &&
+					     abs(hi - sec_ts_prev_hi[i]) >= 60))
+						sec_ts_round_ramp[i] = true;
+				}
+
+				if (!sec_ts_palm_slot[i]) {
+					ed0 = sec_ts_edge_dist(dev, sec_ts_slot_sx[i],
+							       sec_ts_slot_sy[i]);
+
+					if (!sec_ts_round_ramp[i] &&
+					    hi >= sec_touch_palm_hi &&
+					    lo >= sec_touch_palm_lo &&
+					    df >= sec_touch_palm_diff) {
+						sec_ts_direct_palm[i] = true;
+						sec_ts_palm_slot[i] = true;
+					} else if (ed0 < sec_touch_edge_px &&
+						   !sec_ts_edge_escaped[i] &&
+						   hi >= sec_touch_edge_hi &&
+						   lo >= sec_touch_palm_lo) {
+						sec_ts_direct_palm[i] = true;
+						sec_ts_palm_slot[i] = true;
+					}
+				}
+
+				sec_ts_prev_hi[i] = hi;
+				if (sec_ts_direct_palm[i]) {
+					any_direct = true;
+					sec_ts_last_palm_x = x;
+					sec_ts_last_palm_y = y;
+					sec_ts_last_palm_jiffies = now;
+					sec_ts_have_last_palm = true;
+				}
+			}
+
+			/* Pass 2: Spatial halo & delta-only emission */
+			for (i = 0; i < nslots; i++) {
+				struct input_mt_slot *slot = &dev->mt->slots[i];
+				int x, y, tool, j;
+				s64 r2 = (s64)sec_touch_halo_px * sec_touch_halo_px;
+
+				if (input_mt_get_value(slot, ABS_MT_TRACKING_ID) < 0)
+					continue;
+
+				x = input_mt_get_value(slot, ABS_MT_POSITION_X);
+				y = input_mt_get_value(slot, ABS_MT_POSITION_Y);
+
+				if (!sec_ts_palm_slot[i]) {
+					for (j = 0; j < nslots; j++) {
+						s64 dx, dy;
+
+						if (!sec_ts_direct_palm[j])
+							continue;
+						if (input_mt_get_value(&dev->mt->slots[j],
+								       ABS_MT_TRACKING_ID) < 0)
+							continue;
+						dx = x - input_mt_get_value(&dev->mt->slots[j],
+									    ABS_MT_POSITION_X);
+						dy = y - input_mt_get_value(&dev->mt->slots[j],
+									    ABS_MT_POSITION_Y);
+						if (dx * dx + dy * dy <= r2) {
+							sec_ts_palm_slot[i] = true;
+							break;
+						}
+					}
+				}
+
+				if (!sec_ts_palm_slot[i] && !any_direct &&
+				    sec_ts_have_last_palm &&
+				    time_before(now,
+						sec_ts_last_palm_jiffies +
+						msecs_to_jiffies(sec_touch_halo_ms))) {
+					s64 dx = x - sec_ts_last_palm_x;
+					s64 dy = y - sec_ts_last_palm_y;
+
+					if (dx * dx + dy * dy <= r2)
+						sec_ts_palm_slot[i] = true;
+				}
+
+				if (sec_touch_debug) {
+					int dmaj = input_mt_get_value(slot, ABS_MT_TOUCH_MAJOR);
+					int dmin = input_mt_get_value(slot, ABS_MT_TOUCH_MINOR);
+					pr_info("sec_touch: s=%d tid=%d maj=%d min=%d xy=(%d,%d) dir=%d palm=%d\n",
+						i, sec_ts_tid[i], dmaj, dmin, x, y,
+						sec_ts_direct_palm[i], sec_ts_palm_slot[i]);
+				}
+
+				tool = sec_ts_palm_slot[i] ? MT_TOOL_PALM : MT_TOOL_FINGER;
+				if (input_mt_get_value(slot, ABS_MT_TOOL_TYPE) != tool) {
+					bool need_slot =
+						(input_abs_get_val(dev, ABS_MT_SLOT) != i);
+					int needed = need_slot ? 3 : 2;
+
+					if (dev->num_vals + needed >= dev->max_vals)
+						break;
+
+					if (need_slot) {
+						input_abs_set_val(dev, ABS_MT_SLOT, i);
+						v = &dev->vals[dev->num_vals++];
+						v->type = EV_ABS;
+						v->code = ABS_MT_SLOT;
+						v->value = i;
+					}
+
+					input_mt_set_value(slot, ABS_MT_TOOL_TYPE, tool);
+					v = &dev->vals[dev->num_vals++];
+					v->type = EV_ABS;
+					v->code = ABS_MT_TOOL_TYPE;
+					v->value = tool;
+				}
+			}
+		}
+
+		if (!(is_sec_ts && type == EV_ABS && code == ABS_MT_TOOL_TYPE)) {
+			v = &dev->vals[dev->num_vals++];
+			v->type = type;
+			v->code = code;
+			v->value = value;
+		}
 	}
 
 	if (disposition & INPUT_FLUSH) {
@@ -2272,6 +2599,25 @@ int input_register_device(struct input_dev *dev)
 
 	/* KEY_RESERVED is not supposed to be transmitted to userspace. */
 	__clear_bit(KEY_RESERVED, dev->keybit);
+
+	if (dev->name && strcmp(dev->name, "sec_touchscreen") == 0) {
+		if (dev->absinfo) {
+			input_set_abs_params(dev, ABS_MT_TOOL_TYPE, 0, MT_TOOL_MAX, 0, 0);
+			dev->absinfo[ABS_MT_POSITION_X].resolution = 11;
+			dev->absinfo[ABS_MT_POSITION_Y].resolution = 11;
+			dev->absinfo[ABS_MT_TOUCH_MAJOR].resolution = 1;
+			dev->absinfo[ABS_MT_TOUCH_MINOR].resolution = 1;
+			if (test_bit(ABS_MT_TRACKING_ID, dev->absbit))
+				dev->absinfo[ABS_MT_TRACKING_ID].value = -1;
+		}
+	}
+
+	if (dev->name && strcmp(dev->name, "sec_e-pen") == 0) {
+		if (dev->absinfo) {
+			dev->absinfo[ABS_X].resolution = 101;
+			dev->absinfo[ABS_Y].resolution = 101;
+		}
+	}
 
 	/* Make sure that bitmasks not mentioned in dev->evbit are clean. */
 	input_cleanse_bitmasks(dev);

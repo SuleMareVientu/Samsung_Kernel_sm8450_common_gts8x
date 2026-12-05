@@ -92,6 +92,9 @@ int input_mt_init_slots(struct input_dev *dev, unsigned int num_slots,
 	for (i = 0; i < num_slots; i++)
 		input_mt_set_value(&mt->slots[i], ABS_MT_TRACKING_ID, -1);
 
+	if (dev->absinfo)
+		dev->absinfo[ABS_MT_TRACKING_ID].value = -1;
+
 	/* Mark slots as 'unused' */
 	mt->frame = 1;
 
