@@ -2088,9 +2088,39 @@ EXPORT_SYMBOL(__i2c_transfer);
  * Note that there is no requirement that each message be sent to
  * the same slave address, although that is the most common model.
  */
+static int sec_ts_block_spen_mode = 1;
+module_param(sec_ts_block_spen_mode, int, 0644);
+
 int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 {
+	struct i2c_msg patched_msg;
+	struct i2c_msg *exec_msgs = msgs;
+	u8 patched_buf[4];
 	int ret;
+
+	/*
+	 * Novatek NT36523 firmware permanently locks out multi-touch fingers
+	 * under a resting palm once SET_SPEN_MODE=1 (0x0c, 0x01) or
+	 * PALM_SUPPORT_STYLUS=2 (0x04, 0x02) is written, and SET_SPEN_MODE=0
+	 * does not release it. Rewrite both on a80000.i2c to PALM_NORMAL
+	 * (0x04, 0x01) so firmware ACKs cleanly without locking multi-touch.
+	 */
+	if (sec_ts_block_spen_mode && num == 1 && msgs &&
+	    msgs[0].addr == 0x01 && !(msgs[0].flags & I2C_M_RD) &&
+	    msgs[0].len == 4 && msgs[0].buf &&
+	    msgs[0].buf[0] == 0x50 && msgs[0].buf[1] == 0x7F &&
+	    ((msgs[0].buf[2] == 0x0C && msgs[0].buf[3] == 0x01) ||
+	     (msgs[0].buf[2] == 0x04 && msgs[0].buf[3] == 0x02)) &&
+	    adap && adap->dev.parent &&
+	    strcmp(dev_name(adap->dev.parent), "a80000.i2c") == 0) {
+		patched_msg = msgs[0];
+		patched_buf[0] = 0x50;
+		patched_buf[1] = 0x7F;
+		patched_buf[2] = 0x04;
+		patched_buf[3] = 0x01;
+		patched_msg.buf = patched_buf;
+		exec_msgs = &patched_msg;
+	}
 
 	/* REVISIT the fault reporting model here is weak:
 	 *
@@ -2112,7 +2142,7 @@ int i2c_transfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 	if (ret)
 		return ret;
 
-	ret = __i2c_transfer(adap, msgs, num);
+	ret = __i2c_transfer(adap, exec_msgs, num);
 	i2c_unlock_bus(adap, I2C_LOCK_SEGMENT);
 
 	return ret;
